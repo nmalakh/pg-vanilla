@@ -213,6 +213,8 @@ extern TupleDesc CreateTupleDescCopy(TupleDesc tupdesc);
 
 extern TupleDesc CreateTupleDescTruncatedCopy(TupleDesc tupdesc, int natts);
 
+extern TupleDesc CreateTupleDescCopySpecial(TupleDesc tupdesc, int startatt, int natts);
+
 extern TupleDesc CreateTupleDescCopyConstr(TupleDesc tupdesc);
 
 #define TupleDescSize(src) \

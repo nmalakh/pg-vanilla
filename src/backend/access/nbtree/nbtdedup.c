@@ -70,6 +70,11 @@ _bt_dedup_pass(Relation rel, Buffer buf, IndexTuple newitem, Size newitemsz,
 	bool		singlevalstrat = false;
 	int			nkeyatts = IndexRelationGetNumberOfKeyAttributes(rel);
 	XLogRecPtr	recptr;
+	bool		use_prefix_compression = rel->rd_index->indncompresscolumns;
+
+//	elog(NOTICE, "_bt_dedup_pass");
+	if (IsSystemRelation(rel) || !P_ISLEAF(opaque))
+		use_prefix_compression = false;
 
 	/* Passed-in newitemsz is MAXALIGNED but does not include line pointer */
 	newitemsz += sizeof(ItemIdData);
@@ -91,6 +96,7 @@ _bt_dedup_pass(Relation rel, Buffer buf, IndexTuple newitem, Size newitemsz,
 	state->base = NULL;
 	state->baseoff = InvalidOffsetNumber;
 	state->basetupsize = 0;
+	state->isprefix = false;
 	/* Metadata about current pending posting list TIDs */
 	state->htids = palloc(state->maxpostingsize);
 	state->nhtids = 0;
@@ -139,6 +145,35 @@ _bt_dedup_pass(Relation rel, Buffer buf, IndexTuple newitem, Size newitemsz,
 		IndexTuple	itup = (IndexTuple) PageGetItem(page, itemid);
 
 		Assert(!ItemIdIsDead(itemid));
+		/* Prefix tuples can not be deduplicated */
+
+		if (use_prefix_compression && offnum > minoff)
+		{
+			if (ItemIdIsRedirected(itemid) ||
+					ItemIdIsRedirected(PageGetItemId(page, OffsetNumberPrev(offnum))))
+			{
+				pagesaving += _bt_dedup_finish_pending(newpage, state);
+
+				if (singlevalstrat)
+				{
+					if (state->nmaxitems == 5)
+						_bt_singleval_fillfactor(page, state, newitemsz);
+					else if (state->nmaxitems == 6)
+					{
+						state->deduplicate = false;
+						singlevalstrat = false; /* won't be back here */
+					}
+				}
+
+				_bt_dedup_start_pending(state, itup, offnum);
+
+				if (ItemIdIsRedirected(itemid))
+				{
+					state->isprefix = true;
+				}
+				continue;
+			}
+		}
 
 		if (offnum == minoff)
 		{
@@ -367,7 +402,9 @@ _bt_bottomupdel_pass(Relation rel, Buffer buf, Relation heapRel,
 		 offnum = OffsetNumberNext(offnum))
 	{
 		ItemId		itemid = PageGetItemId(page, offnum);
-		IndexTuple	itup = (IndexTuple) PageGetItem(page, itemid);
+		IndexTuple	itup;
+
+		itup = (IndexTuple) PageGetItem(page, itemid);
 
 		Assert(!ItemIdIsDead(itemid));
 
@@ -574,6 +611,12 @@ _bt_dedup_finish_pending(Page newpage, BTDedupState state)
 		if (PageAddItem(newpage, state->base, tuplesz, tupoff, false, false) == InvalidOffsetNumber)
 			elog(ERROR, "deduplication failed to add tuple to page");
 
+		if (state->isprefix)
+		{
+			ItemId ii = PageGetItemId(newpage, tupoff);
+			ii->lp_flags = LP_REDIRECT;
+		}
+
 		spacesaving = 0;
 	}
 	else
@@ -604,6 +647,7 @@ _bt_dedup_finish_pending(Page newpage, BTDedupState state)
 	state->nhtids = 0;
 	state->nitems = 0;
 	state->phystupsize = 0;
+	state->isprefix = false;
 
 	return spacesaving;
 }

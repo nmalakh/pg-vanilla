@@ -541,6 +541,7 @@ smgrdounlinkall(SMgrRelation *rels, int nrels, bool isRedo)
 	RelFileLocatorBackend *rlocators;
 	ForkNumber	forknum;
 
+	elog(LOG, "smgrdounlinkall: unlinking all %d\n", nrels);
 	if (nrels == 0)
 		return;
 

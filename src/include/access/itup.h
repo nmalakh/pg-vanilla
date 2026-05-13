@@ -103,6 +103,10 @@ extern void index_deform_tuple_internal(TupleDesc tupleDescriptor,
 extern IndexTuple CopyIndexTuple(IndexTuple source);
 extern IndexTuple index_truncate_tuple(TupleDesc sourceDescriptor,
 									   IndexTuple source, int leavenatts);
+extern void index_split_tuple(IndexTuple tup, IndexTuple *prefix,
+							  IndexTuple *postfix, TupleDesc tupleDesc, int nprefixattrs);
+extern void index_concat_tuples(IndexTuple *tup, IndexTuple prefix,
+								IndexTuple postfix, TupleDesc tupleDesc);
 
 
 /*

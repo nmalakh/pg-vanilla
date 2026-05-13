@@ -196,8 +196,8 @@ extern void IndexSetParentIndex(Relation partitionIdx, Oid parentOid);
 static inline int64
 itemptr_encode(const ItemPointerData *itemptr)
 {
-	BlockNumber block = ItemPointerGetBlockNumber(itemptr);
-	OffsetNumber offset = ItemPointerGetOffsetNumber(itemptr);
+	BlockNumber block = ItemPointerGetBlockNumberNoCheck(itemptr); //ItemPointerGetBlockNumber(itemptr);
+	OffsetNumber offset = ItemPointerGetOffsetNumberNoCheck(itemptr);  //ItemPointerGetOffsetNumber(itemptr);
 	int64		encoded;
 
 	/*

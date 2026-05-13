@@ -1858,8 +1858,11 @@ heapam_index_validate_scan(Relation heapRelation,
 				/*
 				 * Remember index items seen earlier on the current heap page
 				 */
-				if (ItemPointerGetBlockNumber(indexcursor) == root_blkno)
-					in_index[ItemPointerGetOffsetNumber(indexcursor) - 1] = true;
+				if (ItemPointerGetBlockNumberNoCheck(indexcursor) == root_blkno)
+					in_index[ItemPointerGetOffsetNumberNoCheck(indexcursor) - 1] = true;
+
+//				if (ItemPointerGetBlockNumber(indexcursor) == root_blkno)
+//					in_index[ItemPointerGetOffsetNumber(indexcursor) - 1] = true;
 			}
 
 			tuplesort_empty = !tuplesort_getdatum(state->tuplesort, true,

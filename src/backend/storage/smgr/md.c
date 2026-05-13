@@ -337,6 +337,7 @@ mdcreate(SMgrRelation reln, ForkNumber forknum, bool isRedo)
 void
 mdunlink(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isRedo)
 {
+	elog(LOG, "mdunlink: unlinking\n");
 	/* Now do the per-fork work */
 	if (forknum == InvalidForkNumber)
 	{
@@ -358,6 +359,7 @@ do_truncate(const char *path)
 
 	ret = pg_truncate(path, 0);
 
+	elog(LOG, "do_truncate %s\n", path);
 	/* Log a warning here to avoid repetition in callers. */
 	if (ret < 0 && errno != ENOENT)
 	{

@@ -145,6 +145,8 @@ _bt_readpage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum,
 				ignore_killed_tuples = scan->ignore_killed_tuples;
 	int			itemIndex,
 				indnatts;
+	TupleDesc	itupdesc = RelationGetDescr(scan->indexRelation);
+	bool		use_prefix_compression = scan->indexRelation->rd_index->indncompresscolumns;
 
 	/* save the page/buffer block number, along with its sibling links */
 	page = BufferGetPage(so->currPos.buf);
@@ -168,6 +170,9 @@ _bt_readpage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum,
 	arrayKeys = so->numArrayKeys != 0;
 	minoff = P_FIRSTDATAKEY(opaque);
 	maxoff = PageGetMaxOffsetNumber(page);
+
+	if (IsSystemRelation(scan->indexRelation) || !P_ISLEAF(opaque))
+		use_prefix_compression = false;
 
 	/* initialize page-level state that we'll pass to _bt_checkkeys */
 	pstate.minoff = minoff;
@@ -253,6 +258,26 @@ _bt_readpage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum,
 			}
 
 			itup = (IndexTuple) PageGetItem(page, iid);
+
+			if (!use_prefix_compression)
+				itup = (IndexTuple) PageGetItem(page, iid);
+			else
+			{
+				if (ItemIdIsRedirected(iid))
+				{
+					index_concat_tuples(&itup, (IndexTuple) PageGetItem(page, iid),
+						(IndexTuple) PageGetItem(page, PageGetItemId(page, offnum + 1)),
+						itupdesc);
+					offnum++;
+					elog(DEBUG1, "_bt_readpage. ItemIdIsRedirected offnum %u", offnum);
+				}
+				else
+				{
+					elog(DEBUG1, "_bt_readpage. concat item at offnum %u", offnum);
+					itup = _bt_build_tuple(page, offnum, itupdesc);
+				}
+			}
+
 			Assert(!BTreeTupleIsPivot(itup));
 
 			pstate.offnum = offnum;

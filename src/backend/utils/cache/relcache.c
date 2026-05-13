@@ -3614,6 +3614,7 @@ RelationBuildLocalRelation(const char *relname,
 		datt->attgenerated = satt->attgenerated;
 		datt->attnotnull = satt->attnotnull;
 		has_not_null |= satt->attnotnull;
+
 		populate_compact_attribute(rel->rd_att, i);
 
 		if (satt->attnotnull)

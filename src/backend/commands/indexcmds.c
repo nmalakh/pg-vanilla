@@ -244,7 +244,7 @@ CheckIndexCompatible(Oid oldId,
 	 */
 	indexInfo = makeIndexInfo(numberOfAttributes, numberOfAttributes,
 							  accessMethodId, NIL, NIL, false, false,
-							  false, false, amsummarizing, isWithoutOverlaps);
+							  false, false, amsummarizing, isWithoutOverlaps, 0); //TODO what value must be there?
 	typeIds = palloc_array(Oid, numberOfAttributes);
 	collationIds = palloc_array(Oid, numberOfAttributes);
 	opclassIds = palloc_array(Oid, numberOfAttributes);
@@ -667,6 +667,12 @@ DefineIndex(ParseState *pstate,
 				 errmsg("cannot use more than %d columns in an index",
 						INDEX_MAX_KEYS)));
 
+	if (stmt->compressColumns >= numberOfAttributes)
+		ereport(ERROR,
+				(errcode(ERRCODE_TOO_MANY_COLUMNS),
+				errmsg("too many columns to compress: index columns number %d, specified compression number %d",
+					 	numberOfAttributes, numberOfAttributes - 1)));
+
 	/*
 	 * Only SELECT ... FOR UPDATE/SHARE are allowed while doing a standard
 	 * index build; but for concurrent builds we allow INSERT/UPDATE/DELETE
@@ -896,6 +902,12 @@ DefineIndex(ParseState *pstate,
 				 errmsg("access method \"%s\" does not support WITHOUT OVERLAPS constraints",
 						accessMethodName)));
 
+	if (stmt->compressColumns && !(strcmp(accessMethodName, "btree") == 0))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("access method \"%s\" does not support prefix compression",
+					 	accessMethodName)));
+
 	amcanorder = amRoutine->amcanorder;
 	amoptions = amRoutine->amoptions;
 	amissummarizing = amRoutine->amsummarizing;
@@ -931,7 +943,8 @@ DefineIndex(ParseState *pstate,
 							  !concurrent,
 							  concurrent,
 							  amissummarizing,
-							  stmt->iswithoutoverlaps);
+							  stmt->iswithoutoverlaps,
+							  stmt->compressColumns);
 
 	typeIds = palloc_array(Oid, numberOfAttributes);
 	collationIds = palloc_array(Oid, numberOfAttributes);

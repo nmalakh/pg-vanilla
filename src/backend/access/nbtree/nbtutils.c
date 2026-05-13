@@ -199,6 +199,7 @@ _bt_killitems(IndexScanDesc scan)
 	int			numKilled = so->numKilled;
 	bool		killedsomething = false;
 	Buffer		buf;
+	bool		use_prefix_compression = scan->indexRelation->rd_index->indncompresscolumns;
 
 	Assert(numKilled > 0);
 	Assert(BTScanPosIsValid(so->currPos));
@@ -254,6 +255,10 @@ _bt_killitems(IndexScanDesc scan)
 
 	page = BufferGetPage(buf);
 	opaque = BTPageGetOpaque(page);
+
+	if (IsSystemRelation(scan->indexRelation) || !P_ISLEAF(opaque))
+		use_prefix_compression = false;
+
 	minoff = P_FIRSTDATAKEY(opaque);
 	maxoff = PageGetMaxOffsetNumber(page);
 
@@ -276,6 +281,12 @@ _bt_killitems(IndexScanDesc scan)
 			ItemId		iid = PageGetItemId(page, offnum);
 			IndexTuple	ituple = (IndexTuple) PageGetItem(page, iid);
 			bool		killtuple = false;
+
+			if (use_prefix_compression && ItemIdIsRedirected(iid))
+			{
+				offnum = OffsetNumberNext(offnum);
+				continue;
+			}
 
 			if (BTreeTupleIsPosting(ituple))
 			{
@@ -1215,4 +1226,82 @@ _bt_allequalimage(Relation rel, bool debugmessage)
 	}
 
 	return allequalimage;
+}
+
+/*
+ * For compressed index get prefix offset by postfix offset. 
+ */
+OffsetNumber
+_bt_find_prefix_offset(Page page, OffsetNumber postfixOffset)
+{
+	OffsetNumber offnum;
+	BTPageOpaque opaque = (BTPageOpaque) PageGetSpecialPointer(page);
+	ItemId id;
+	bool done = false;
+
+	/* We shounldn't meet high key here. */
+	Assert(postfixOffset >= P_FIRSTDATAKEY(opaque));
+
+	offnum = postfixOffset;
+	while (offnum >= P_FIRSTDATAKEY(opaque)	&&
+		   !done)
+	{
+		offnum = OffsetNumberPrev(offnum);
+		id = PageGetItemId(page, offnum);
+		if (ItemIdIsRedirected(id))
+			done = true;
+	}
+
+	Assert(ItemIdIsRedirected(id));
+	return offnum;
+}
+
+/*
+ * For compressed index get prefix tuple by postfix tuple offset.
+ */
+IndexTuple
+_bt_find_prefix_tuple(Page page, OffsetNumber postfixOffset)
+{
+	OffsetNumber offnum;
+	BTPageOpaque opaque = (BTPageOpaque) PageGetSpecialPointer(page);
+	ItemId id;
+	bool done = false;
+
+	/* We shounldn't meet high key here. */
+	Assert(postfixOffset >= P_FIRSTDATAKEY(opaque));
+
+	offnum = postfixOffset;
+	while (offnum >= P_FIRSTDATAKEY(opaque)	&&
+		   !done)
+	{
+		offnum = OffsetNumberPrev(offnum);
+		id = PageGetItemId(page, offnum);
+		if (ItemIdIsRedirected(id))
+			done = true;
+	}
+
+	/* Ensure that it's a prefix */
+	Assert(ItemIdIsRedirected(id));
+	return (IndexTuple) PageGetItem(page, id);
+}
+
+/*
+ * For index with compressed prefix restore real tuple by postfix
+ */
+IndexTuple
+_bt_build_tuple(Page page, OffsetNumber postfixOffset, TupleDesc tupdesc)
+{
+	OffsetNumber prefixOffset;
+	IndexTuple prefix;
+	IndexTuple postfix;
+	IndexTuple itup;
+
+	prefixOffset = _bt_find_prefix_offset(page, postfixOffset);
+	elog(DEBUG1, "_bt_build_tuple. prefix/postfix %u, %u", prefixOffset, postfixOffset);
+
+	prefix = (IndexTuple) PageGetItem(page, PageGetItemId(page, prefixOffset));
+	postfix = (IndexTuple) PageGetItem(page, PageGetItemId(page, postfixOffset));
+
+	index_concat_tuples(&itup, prefix, postfix, tupdesc);
+	return itup;
 }

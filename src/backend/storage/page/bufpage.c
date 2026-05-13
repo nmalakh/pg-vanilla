@@ -339,7 +339,8 @@ PageAddItemExtended(Page page,
 
 	/* set the line pointer */
 	ItemIdSetNormal(itemId, upper, size);
-
+	if (size == 0)
+		elog(LOG, "PageAddItemExtended: something wrong, size = 0\n");
 	/*
 	 * Items normally contain no uninitialized bytes.  Core bufpage consumers
 	 * conform, but this is not a necessary coding rule; a new index AM could

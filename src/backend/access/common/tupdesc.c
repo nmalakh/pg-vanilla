@@ -19,6 +19,7 @@
 
 #include "postgres.h"
 
+#include "miscadmin.h"
 #include "access/htup_details.h"
 #include "access/toast_compression.h"
 #include "access/tupdesc_details.h"
@@ -107,7 +108,6 @@ populate_compact_attribute(TupleDesc tupdesc, int attnum)
 	 * builds.
 	 */
 	dst = &tupdesc->compact_attrs[attnum];
-
 	populate_compact_attribute_internal(src, dst);
 }
 
@@ -326,6 +326,45 @@ CreateTupleDescTruncatedCopy(TupleDesc tupdesc, int natts)
 
 	return desc;
 }
+
+TupleDesc
+CreateTupleDescCopySpecial(TupleDesc tupdesc, int startatt, int natts)
+{
+	TupleDesc	desc;
+	int			i;
+
+	Assert(natts <= tupdesc->natts);
+	Assert(startatt < tupdesc->natts);
+
+	desc = CreateTemplateTupleDesc(natts);
+
+	memcpy(TupleDescAttr(desc, 0),
+		   TupleDescAttr(tupdesc, 0),
+		   natts * sizeof(FormData_pg_attribute));
+
+	/*
+	 * Since we're not copying constraints and defaults, clear fields
+	 * associated with them.
+	 */
+	for (i = 0; i < natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, (i + startatt));
+		att->attnotnull = false;
+		att->atthasdef = false;
+		att->atthasmissing = false;
+		att->attidentity = '\0';
+		att->attgenerated = '\0';
+
+		populate_compact_attribute(desc, i);
+	}
+
+	/* We can copy the tuple type identification, too */
+	desc->tdtypeid = tupdesc->tdtypeid;
+	desc->tdtypmod = tupdesc->tdtypmod;
+
+	return desc;
+}
+
 
 /*
  * CreateTupleDescCopyConstr

@@ -884,6 +884,7 @@ typedef struct BTDedupStateData
 	IndexTuple	base;			/* Use to form new posting list */
 	OffsetNumber baseoff;		/* page offset of base */
 	Size		basetupsize;	/* base size without original posting list */
+	bool		isprefix;		/* For index compression, indicates type of tuple */
 
 	/* Other metadata about pending posting list */
 	ItemPointer htids;			/* Heap TIDs in pending posting list */
@@ -1219,6 +1220,8 @@ extern void _bt_finish_split(Relation rel, Relation heaprel, Buffer lbuf,
 							 BTStack stack);
 extern Buffer _bt_getstackbuf(Relation rel, Relation heaprel, BTStack stack,
 							  BlockNumber child);
+extern bool _bt_isbinaryequal(TupleDesc itupdesc, IndexTuple itup,
+							  int nindatts, IndexTuple ituptoinsert);
 
 /*
  * prototypes for functions in nbtsplitloc.c
@@ -1314,6 +1317,11 @@ extern bool _bt_check_natts(Relation rel, bool heapkeyspace, Page page,
 extern void _bt_check_third_page(Relation rel, Relation heap,
 								 bool needheaptidspace, Page page, IndexTuple newtup);
 extern bool _bt_allequalimage(Relation rel, bool debugmessage);
+extern OffsetNumber _bt_find_prefix_offset(Page page, 
+										   OffsetNumber postfixOffset);
+extern IndexTuple _bt_find_prefix_tuple(Page page, OffsetNumber postfixOffset);
+extern IndexTuple _bt_build_tuple(Page page, OffsetNumber postfixOffset,
+								  TupleDesc tupdesc);
 
 /*
  * prototypes for functions in nbtvalidate.c

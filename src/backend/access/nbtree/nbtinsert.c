@@ -1003,6 +1003,7 @@ _bt_findinsertloc(Relation rel,
 
 	if (insertstate->postingoff == -1)
 	{
+		//TODO add prefix compression
 		/*
 		 * There is an overlapping posting list tuple with its LP_DEAD bit
 		 * set.  We don't want to unnecessarily unset its LP_DEAD bit while
@@ -1138,6 +1139,12 @@ _bt_insertonpg(Relation rel,
 	IndexTuple	origitup = NULL;
 	IndexTuple	nposting = NULL;
 	XLogRecPtr	recptr;
+	bool		use_prefix_compression = rel->rd_index->indncompresscolumns;
+	bool		compress = false;
+	IndexTuple	itupPrefix;
+	IndexTuple	itupPostfix;
+	Size		size_required = itemsz;
+	TupleDesc tupdesc = RelationGetDescr(rel);
 
 	page = BufferGetPage(buf);
 	opaque = BTPageGetOpaque(page);
@@ -1167,6 +1174,9 @@ _bt_insertonpg(Relation rel,
 	 * only routines that allocate new internal pages.
 	 */
 	Assert(isleaf || newitemoff > P_FIRSTDATAKEY(opaque));
+
+	if (IsSystemRelation(rel) || !isleaf)
+		use_prefix_compression = false;
 
 	/*
 	 * Do we need to split an existing posting list item?
@@ -1214,6 +1224,30 @@ _bt_insertonpg(Relation rel,
 		/* Alter offset so that newitem goes after posting list */
 		newitemoff = OffsetNumberNext(newitemoff);
 	}
+	
+	if (use_prefix_compression)
+	{
+		IndexTuple		prevPrefix;
+		OffsetNumber	prevPrefixOffset;
+
+		index_split_tuple(itup, &itupPrefix, &itupPostfix, tupdesc,
+						  rel->rd_index->indncompresscolumns);
+		size_required = MAXALIGN(IndexTupleSize(itupPrefix)) +
+						MAXALIGN(IndexTupleSize(itupPostfix)) +
+						sizeof(ItemIdData);
+		if (newitemoff > P_FIRSTKEY)
+		{
+			prevPrefixOffset = _bt_find_prefix_offset(page, newitemoff);
+			prevPrefix = (IndexTuple) PageGetItem(page, PageGetItemId(page, prevPrefixOffset));
+			
+			if (_bt_isbinaryequal(tupdesc, prevPrefix,
+								  rel->rd_index->indncompresscolumns, itupPrefix))
+			{
+				compress = true;
+				size_required = itemsz;
+			}
+		}
+	}
 
 	/*
 	 * Do we need to split the page to fit the item on it?
@@ -1222,14 +1256,14 @@ _bt_insertonpg(Relation rel,
 	 * so this comparison is correct even though we appear to be accounting
 	 * only for the item and not for its line pointer.
 	 */
-	if (PageGetFreeSpace(page) < itemsz)
+	if (PageGetFreeSpace(page) < size_required)
 	{
 		Buffer		rbuf;
 
 		Assert(!split_only_page);
 
 		/* split the buffer into left and right halves */
-		rbuf = _bt_split(rel, heaprel, itup_key, buf, cbuf, newitemoff, itemsz,
+		rbuf = _bt_split(rel, heaprel, itup_key, buf, cbuf, newitemoff, size_required,
 						 itup, origitup, nposting, postingoff);
 		PredicateLockPageSplit(rel,
 							   BufferGetBlockNumber(buf),
@@ -1293,15 +1327,53 @@ _bt_insertonpg(Relation rel,
 			}
 		}
 
+		if (use_prefix_compression)
+		{
+		}
+
 		/* Do the update.  No ereport(ERROR) until changes are logged */
 		START_CRIT_SECTION();
 
 		if (postingoff != 0)
 			memcpy(oposting, nposting, MAXALIGN(IndexTupleSize(nposting)));
 
-		if (PageAddItem(page, itup, itemsz, newitemoff, false, false) == InvalidOffsetNumber)
-			elog(PANIC, "failed to add new item to block %u in index \"%s\"",
-				 BufferGetBlockNumber(buf), RelationGetRelationName(rel));
+//		if (PageAddItem(page, itup, itemsz, newitemoff, false, false) == InvalidOffsetNumber)
+//			elog(PANIC, "failed to add new item to block %u in index \"%s\"",
+//				 BufferGetBlockNumber(buf), RelationGetRelationName(rel));
+
+		if (use_prefix_compression)
+		{
+			if (compress)
+			{
+				if (PageAddItem(page, itupPostfix, itemsz, newitemoff, false,
+						false) == InvalidOffsetNumber)
+					elog(PANIC, "failed to add new item to block %u in index \"%s\"",
+						BufferGetBlockNumber(buf), RelationGetRelationName(rel));
+			}
+			else
+			{
+				ItemId ii_prefix;
+
+				if (PageAddItem(page, itupPrefix, itemsz, newitemoff, false,
+						false) == InvalidOffsetNumber)
+					elog(PANIC, "failed to add new item to block %u in index \"%s\"",
+						BufferGetBlockNumber(buf), RelationGetRelationName(rel));
+
+				ii_prefix = PageGetItemId(page, newitemoff);
+				ii_prefix->lp_flags = LP_REDIRECT;
+				if (PageAddItem(page, itupPostfix, itemsz, OffsetNumberNext(newitemoff), false,
+						false) == InvalidOffsetNumber)
+					elog(PANIC, "failed to add new item to block %u in index \"%s\"",
+						BufferGetBlockNumber(buf), RelationGetRelationName(rel));
+			}
+		}
+		else
+		{
+			if (PageAddItem(page, itup, itemsz, newitemoff, false,
+					false) == InvalidOffsetNumber)
+				elog(PANIC, "failed to add new item to block %u in index \"%s\"",
+			BufferGetBlockNumber(buf), RelationGetRelationName(rel));
+		}
 
 		MarkBufferDirty(buf);
 
@@ -1336,7 +1408,7 @@ _bt_insertonpg(Relation rel,
 			xl_btree_metadata xlmeta;
 			uint8		xlinfo;
 			uint16		upostingoff;
-
+			//TODO for new prefix case there must be two records
 			xlrec.offnum = newitemoff;
 
 			XLogBeginInsert();
@@ -1519,6 +1591,9 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 				isleaf,
 				isrightmost;
 	XLogRecPtr	recptr;
+	bool		use_prefix_compression = rel->rd_index->indncompresscolumns;
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	bool		first_right = true;
 
 	/*
 	 * origpage is the original page to be split.  leftpage is a temporary
@@ -1536,6 +1611,8 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 	origpage = BufferGetPage(buf);
 	oopaque = BTPageGetOpaque(origpage);
 	isleaf = P_ISLEAF(oopaque);
+	if (!isleaf)
+		use_prefix_compression = false;
 	isrightmost = P_RIGHTMOST(oopaque);
 	maxoff = PageGetMaxOffsetNumber(origpage);
 	origpagenumber = BufferGetBlockNumber(buf);
@@ -1674,9 +1751,22 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 			lastleftoff = OffsetNumberPrev(firstrightoff);
 			Assert(lastleftoff >= P_FIRSTDATAKEY(oopaque));
 			itemid = PageGetItemId(origpage, lastleftoff);
+
 			lastleft = (IndexTuple) PageGetItem(origpage, itemid);
 			if (lastleftoff == origpagepostingoff)
 				lastleft = nposting;
+		}
+
+		if (use_prefix_compression)
+		{
+			//TODO for posting lists should be something else?
+			OffsetNumber lastleftoff = OffsetNumberPrev(firstrightoff);
+			if (ItemIdIsRedirected(PageGetItemId(origpage, lastleftoff)))
+				lastleftoff = OffsetNumberPrev(firstrightoff);
+			Assert(!ItemIdIsRedirected(PageGetItemId(origpage, lastleftoff)));
+			Assert(!ItemIdIsRedirected(PageGetItemId(origpage, firstrightoff)));
+			lastleft = _bt_build_tuple(origpage, OffsetNumberPrev(firstrightoff), tupdesc);
+			firstright = _bt_build_tuple(origpage, firstrightoff, tupdesc);
 		}
 
 		lefthighkey = _bt_truncate(rel, lastleft, firstright, itup_key);
@@ -1816,6 +1906,7 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 	 * Note: we *must* insert at least the right page's items in item-number
 	 * order, for the benefit of _bt_restore_page().
 	 */
+
 	for (i = P_FIRSTDATAKEY(oopaque); i <= maxoff; i = OffsetNumberNext(i))
 	{
 		IndexTuple	dataitem;
@@ -1838,6 +1929,36 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 			if (newitemonleft)
 			{
 				Assert(newitemoff <= firstrightoff);
+				if (use_prefix_compression)
+				{
+					OffsetNumber prevPrefixOffsetNumber = _bt_find_prefix_offset(leftpage, OffsetNumberPrev(afterleftoff));
+					ItemId prevPrefixId = PageGetItemId(leftpage, prevPrefixOffsetNumber);
+					IndexTuple prevPrefix = (IndexTuple) PageGetItem(leftpage, prevPrefixId);
+					IndexTuple itupPrefix;
+					IndexTuple itupPostfix;
+
+					index_split_tuple(newitem, &itupPrefix, &itupPostfix, tupdesc,
+							rel->rd_index->indncompresscolumns);
+					if (!_bt_isbinaryequal(tupdesc, prevPrefix, rel->rd_index->indncompresscolumns, itupPrefix))
+					{
+						ItemId ii_new;
+
+						if (!_bt_pgaddtup(leftpage, IndexTupleSize(itupPrefix), itupPrefix, afterleftoff,
+									false))
+						{
+							memset(rightpage, 0, BufferGetPageSize(rbuf));
+							elog(ERROR, "failed to add new item to the left sibling"
+						 	" while splitting block %u of index \"%s\"",
+						 	origpagenumber, RelationGetRelationName(rel));
+						}
+
+						ii_new = PageGetItemId(leftpage, afterleftoff);
+						ii_new->lp_flags = LP_REDIRECT;
+						afterleftoff = OffsetNumberNext(afterleftoff);
+					}
+					newitem = itupPostfix;
+					itemsz = IndexTupleSize(itupPostfix);
+				}
 				if (!_bt_pgaddtup(leftpage, newitemsz, newitem, afterleftoff,
 								  false))
 				{
@@ -1850,6 +1971,36 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 			else
 			{
 				Assert(newitemoff >= firstrightoff);
+				if (use_prefix_compression)
+				{
+					OffsetNumber prevPrefixOffsetNumber = _bt_find_prefix_offset(rightpage, OffsetNumberPrev(afterrightoff));
+					ItemId prevPrefixId = PageGetItemId(rightpage, prevPrefixOffsetNumber);
+					IndexTuple prevPrefix = (IndexTuple) PageGetItem(rightpage, prevPrefixId);
+					IndexTuple itupPrefix;
+					IndexTuple itupPostfix;
+
+					index_split_tuple(newitem, &itupPrefix, &itupPostfix, tupdesc,
+							rel->rd_index->indncompresscolumns);
+					if (!_bt_isbinaryequal(tupdesc, prevPrefix, rel->rd_index->indncompresscolumns, itupPrefix))
+					{
+						ItemId ii_new;
+
+						if (!_bt_pgaddtup(rightpage, IndexTupleSize(itupPrefix), itupPrefix, afterleftoff,
+									false))
+						{
+							memset(rightpage, 0, BufferGetPageSize(rbuf));
+							elog(ERROR, "failed to add new item to the left sibling"
+						 	" while splitting block %u of index \"%s\"",
+						 	origpagenumber, RelationGetRelationName(rel));
+						}
+
+						ii_new = PageGetItemId(rightpage, afterleftoff);
+						ii_new->lp_flags = LP_REDIRECT;
+						afterrightoff = OffsetNumberNext(afterrightoff);
+					}
+					newitem = itupPostfix;
+					itemsz = IndexTupleSize(itupPostfix);
+				}
 				if (!_bt_pgaddtup(rightpage, newitemsz, newitem, afterrightoff,
 								  afterrightoff == minusinfoff))
 				{
@@ -1870,10 +2021,39 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 					 " while splitting block %u of index \"%s\"",
 					 origpagenumber, RelationGetRelationName(rel));
 			}
+			if (use_prefix_compression && ItemIdIsRedirected(itemid))
+			{
+				ItemId ii_new = PageGetItemId(leftpage, afterleftoff);
+				ii_new->lp_flags = itemid->lp_flags;
+			}
+
 			afterleftoff = OffsetNumberNext(afterleftoff);
 		}
 		else
 		{
+			if (use_prefix_compression && first_right)
+			{
+				if (!ItemIdIsRedirected(itemid))
+				{
+					/* Copy corresponding prefix tuple */
+					OffsetNumber	prevPrefixOffset = _bt_find_prefix_offset(origpage, i);
+					ItemId			prevPrefixId = PageGetItemId(origpage, prevPrefixOffset);
+					ItemId ii_new;
+					IndexTuple 		prevPrefix = (IndexTuple) PageGetItem(origpage, prevPrefixId);
+					if (!_bt_pgaddtup(rightpage, ItemIdGetLength(prevPrefixId),
+									  prevPrefix, afterrightoff, afterrightoff == minusinfoff))
+					{
+						memset(rightpage, 0, BufferGetPageSize(rbuf));
+						elog(ERROR, "failed to add old item to the right sibling"
+							 " while splitting block %u of index \"%s\"",
+							 origpagenumber, RelationGetRelationName(rel));
+					}
+					ii_new = PageGetItemId(rightpage, afterrightoff);
+					ii_new->lp_flags = prevPrefixId->lp_flags;
+
+					afterrightoff = OffsetNumberNext(afterrightoff);
+				}
+			}
 			if (!_bt_pgaddtup(rightpage, itemsz, dataitem, afterrightoff,
 							  afterrightoff == minusinfoff))
 			{
@@ -1881,7 +2061,13 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 					 " while splitting block %u of index \"%s\"",
 					 origpagenumber, RelationGetRelationName(rel));
 			}
+			if (use_prefix_compression)
+			{
+				ItemId ii_new = PageGetItemId(rightpage, afterrightoff);
+				ii_new->lp_flags = itemid->lp_flags;
+			}
 			afterrightoff = OffsetNumberNext(afterrightoff);
+			first_right = false;
 		}
 	}
 
@@ -1894,6 +2080,34 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 		 * not be splitting the page).
 		 */
 		Assert(!newitemonleft && newitemoff == maxoff + 1);
+		if (use_prefix_compression)
+		{
+			OffsetNumber prevPrefixOffsetNumber = _bt_find_prefix_offset(rightpage, OffsetNumberPrev(afterrightoff));
+			ItemId prevPrefixId = PageGetItemId(rightpage, prevPrefixOffsetNumber);
+			IndexTuple prevPrefix = (IndexTuple) PageGetItem(rightpage, prevPrefixId);
+			IndexTuple itupPrefix;
+			IndexTuple itupPostfix;
+
+			index_split_tuple(newitem, &itupPrefix, &itupPostfix, tupdesc,
+					rel->rd_index->indncompresscolumns);
+			if (!_bt_isbinaryequal(tupdesc, prevPrefix, rel->rd_index->indncompresscolumns, itupPrefix))
+			{
+				ItemId ii_new;
+				if (!_bt_pgaddtup(rightpage, IndexTupleSize(itupPrefix), itupPrefix, afterleftoff,
+						false))
+				{
+					memset(rightpage, 0, BufferGetPageSize(rbuf));
+					elog(ERROR, "failed to add new item to the left sibling"
+				 	" while splitting block %u of index \"%s\"",
+				 	origpagenumber, RelationGetRelationName(rel));
+				}
+				ii_new = PageGetItemId(rightpage, afterleftoff);
+				ii_new->lp_flags = LP_REDIRECT;
+				afterrightoff = OffsetNumberNext(afterrightoff);
+			}
+			newitem = itupPostfix;
+			itemsz = IndexTupleSize(itupPostfix);
+		}
 		if (!_bt_pgaddtup(rightpage, newitemsz, newitem, afterrightoff,
 						  afterrightoff == minusinfoff))
 		{
@@ -2741,10 +2955,14 @@ _bt_delete_or_dedup_one_page(Relation rel, Relation heapRel,
 	BTScanInsert itup_key = insertstate->itup_key;
 	Page		page = BufferGetPage(buffer);
 	BTPageOpaque opaque = BTPageGetOpaque(page);
+	bool use_prefix_compression = rel->rd_index->indncompresscolumns;
 
 	Assert(P_ISLEAF(opaque));
 	Assert(simpleonly || itup_key->heapkeyspace);
 	Assert(!simpleonly || (!checkingunique && !uniquedup && !indexUnchanged));
+
+	if (IsSystemRelation(rel) || !P_ISLEAF(opaque))
+		use_prefix_compression = false;
 
 	/*
 	 * Scan over all items to see which ones need to be deleted according to
@@ -2760,7 +2978,6 @@ _bt_delete_or_dedup_one_page(Relation rel, Relation heapRel,
 		 offnum = OffsetNumberNext(offnum))
 	{
 		ItemId		itemId = PageGetItemId(page, offnum);
-
 		if (ItemIdIsDead(itemId))
 			deletable[ndeletable++] = offnum;
 	}
@@ -2801,6 +3018,11 @@ _bt_delete_or_dedup_one_page(Relation rel, Relation heapRel,
 	/* Assume bounds about to be invalidated (this is almost certain now) */
 	insertstate->bounds_valid = false;
 
+	if(use_prefix_compression)
+	{
+		;
+	}
+
 	/*
 	 * Perform bottom-up index deletion pass when executor hint indicated that
 	 * incoming item is logically unchanged, or for a unique index that is
@@ -2821,7 +3043,6 @@ _bt_delete_or_dedup_one_page(Relation rel, Relation heapRel,
 	if ((indexUnchanged || uniquedup) &&
 		_bt_bottomupdel_pass(rel, buffer, heapRel, insertstate->itemsz))
 		return;
-
 	/* Perform deduplication pass (when enabled and index-is-allequalimage) */
 	if (BTGetDeduplicateItems(rel) && itup_key->allequalimage)
 		_bt_dedup_pass(rel, buffer, insertstate->itup, insertstate->itemsz,
@@ -3061,4 +3282,65 @@ _bt_blk_cmp(const void *arg1, const void *arg2)
 	BlockNumber b2 = *((const BlockNumber *) arg2);
 
 	return pg_cmp_u32(b1, b2);
+}
+
+/*
+ * _bt_isbinaryequal -  used in _bt_doinsert and _bt_load to check if tuples
+ * are equal. This is very similar to heap_tuple_attr_equals subroutine. And
+ * this function differs from _bt_isequal because here we require strict
+ * binary equality of tuples.
+ */
+bool
+_bt_isbinaryequal(TupleDesc itupdesc, IndexTuple itup,
+			int nindatts, IndexTuple ituptoinsert)
+{
+	AttrNumber	attno;
+
+	for (attno = 1; attno <= nindatts; attno++)
+	{
+		Datum		datum1,
+					datum2;
+		bool		isnull1,
+					isnull2;
+
+		datum1 = index_getattr(itup, attno, itupdesc, &isnull1);
+		datum2 = index_getattr(ituptoinsert, attno, itupdesc, &isnull2);
+
+		/*
+	 * If one value is NULL and other is not, then they are certainly not
+		 * equal
+		 */
+		if (isnull1 != isnull2)
+			return false;
+
+		/* Both attributes are NULL. They are equal. Step to the next attribute */
+		if (isnull1)
+			continue;
+		/*
+		 * We do simple binary comparison of the two datums.  This may be overly
+		 * strict because there can be multiple binary representations for the
+		 * same logical value.  But we should be OK as long as there are no false
+		 * positives.  Using a type-specific equality operator is messy because
+		 * there could be multiple notions of equality in different operator
+		 * classes; furthermore, we cannot safely invoke user-defined functions
+		 * while holding exclusive buffer lock.
+		 */
+		if (attno <= 0)
+		{
+			/* The only allowed system columns are OIDs, so do this */
+			if (DatumGetObjectId(datum1) != DatumGetObjectId(datum2))
+				return false;
+		}
+		else
+		{
+			CompactAttribute *attr = NULL;
+			Assert(attno <= itupdesc->natts);
+			attr = TupleDescCompactAttr(itupdesc, attno);
+			if(!datumIsEqual(datum1, datum2, attr->attbyval, attr->attlen))
+				return false;
+		}
+	}
+
+	/* if we get here, the keys are equal */
+	return true;
 }

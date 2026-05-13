@@ -47,6 +47,7 @@
 #include "access/tableam.h"
 #include "access/xact.h"
 #include "catalog/index.h"
+#include "catalog/catalog.h"
 #include "commands/progress.h"
 #include "executor/instrument.h"
 #include "miscadmin.h"
@@ -796,8 +797,13 @@ _bt_buildadd(BTWriteState *wstate, BTPageState *state, IndexTuple itup,
 	Size		last_truncextra;
 	Size		pgspc;
 	Size		itupsz;
+	Size		size_required;
 	bool		isleaf;
-
+	bool		use_prefix_compression = false;
+	bool		compress = false;
+	IndexTuple	itupPrefix = NULL;
+	IndexTuple	itupPostfix = NULL;
+	TupleDesc tupdes = RelationGetDescr(wstate->index);
 	/*
 	 * This is a handy place to check for cancel interrupts during the btree
 	 * load phase of index creation.
@@ -814,8 +820,18 @@ _bt_buildadd(BTWriteState *wstate, BTPageState *state, IndexTuple itup,
 	pgspc = PageGetFreeSpace(npage);
 	itupsz = IndexTupleSize(itup);
 	itupsz = MAXALIGN(itupsz);
+
+	size_required = itupsz;
+
 	/* Leaf case has slightly different rules due to suffix truncation */
 	isleaf = (state->btps_level == 0);
+
+	if (!IsSystemRelation(wstate->index) && isleaf &&
+			wstate->index->rd_index->indncompresscolumns)
+	{
+		use_prefix_compression = true;
+	}
+
 
 	/*
 	 * Check whether the new item can fit on a btree page on current level at
@@ -836,6 +852,54 @@ _bt_buildadd(BTWriteState *wstate, BTPageState *state, IndexTuple itup,
 		_bt_check_third_page(wstate->index, wstate->heap, isleaf, npage,
 							 itup);
 
+	if (use_prefix_compression)
+	{
+		IndexTuple prevPrefix;
+		OffsetNumber prevPrefixOffset;
+
+		/* Split new tuple into prefix and postfix tuples */
+		index_split_tuple(itup, &itupPrefix, &itupPostfix, tupdes,
+						  wstate->index->rd_index->indncompresscolumns);
+		size_required = MAXALIGN(IndexTupleSize(itupPrefix))
+					+ MAXALIGN(IndexTupleSize(itupPostfix))
+					+ sizeof(ItemIdData);
+
+		/* If prefix won't match existing one, we will insert both tuples */
+		if (last_off > P_FIRSTKEY)
+		{
+			/*
+			 * Get prefix of the last element on the page
+			 * to check if we can use it for new tuple.
+			 */
+			prevPrefixOffset = _bt_find_prefix_offset(npage, last_off);
+			/*
+			if(IsParallelWorker())
+			{
+				elog(NOTICE, "parallel worker %d pg %d last off %d prev prefix %d", ParallelWorkerNumber, nblkno, last_off, prevPrefixOffset);
+			}
+			else
+			{
+				elog(NOTICE, "no parallel pg %d last %d prev %d", nblkno, last_off, prevPrefixOffset);
+			}
+*/
+			prevPrefix = (IndexTuple) PageGetItem(npage,
+												PageGetItemId(npage, prevPrefixOffset));
+
+			/* Compare new prefix with existing one. */
+			if (_bt_isbinaryequal(tupdes, prevPrefix, 
+								  wstate->index->rd_index->indncompresscolumns, itupPrefix))
+			{
+				compress = true;
+				/*
+				 * Even if we're going to insert only postfix of the given
+				 * tuple, we'd better ensure that initial tuple will fit on 
+				 * the page, because eventually it can became high key.
+				 */
+				size_required = itupsz;
+			}
+		}
+	}
+
 	/*
 	 * Check to see if current page will fit new item, with space left over to
 	 * append a heap TID during suffix truncation when page is a leaf page.
@@ -855,7 +919,7 @@ _bt_buildadd(BTWriteState *wstate, BTPageState *state, IndexTuple itup,
 	 * when applying soft limit, except when last tuple has a posting list.)
 	 */
 	Assert(last_truncextra == 0 || isleaf);
-	if (pgspc < itupsz + (isleaf ? MAXALIGN(sizeof(ItemPointerData)) : 0) ||
+	if (pgspc < size_required + (isleaf ? MAXALIGN(sizeof(ItemPointerData)) : 0) ||
 		(pgspc + last_truncextra < state->btps_full && last_off > P_FIRSTKEY))
 	{
 		/*
@@ -884,65 +948,169 @@ _bt_buildadd(BTWriteState *wstate, BTPageState *state, IndexTuple itup,
 		 */
 		Assert(last_off > P_FIRSTKEY);
 		ii = PageGetItemId(opage, last_off);
-		oitup = (IndexTuple) PageGetItem(opage, ii);
-		_bt_sortaddtup(npage, ItemIdGetLength(ii), oitup, P_FIRSTKEY,
-					   !isleaf);
 
-		/*
-		 * Move 'last' into the high key position on opage.  _bt_blnewpage()
-		 * allocated empty space for a line pointer when opage was first
-		 * created, so this is a matter of rearranging already-allocated space
-		 * on page, and initializing high key line pointer. (Actually, leaf
-		 * pages must also swap oitup with a truncated version of oitup, which
-		 * is sometimes larger than oitup, though never by more than the space
-		 * needed to append a heap TID.)
-		 */
-		hii = PageGetItemId(opage, P_HIKEY);
-		*hii = *ii;
-		ItemIdSetUnused(ii);	/* redundant */
-		((PageHeader) opage)->pd_lower -= sizeof(ItemIdData);
-
-		if (isleaf)
+		if (!use_prefix_compression)
 		{
-			IndexTuple	lastleft;
-			IndexTuple	truncated;
+			oitup = (IndexTuple) PageGetItem(opage, ii);
+			_bt_sortaddtup(npage, ItemIdGetLength(ii), oitup, P_FIRSTKEY,
+				!isleaf);
+			/*
+			* Move 'last' into the high key position on opage.  _bt_blnewpage()
+			* allocated empty space for a line pointer when opage was first
+			* created, so this is a matter of rearranging already-allocated space
+			* on page, and initializing high key line pointer. (Actually, leaf
+			* pages must also swap oitup with a truncated version of oitup, which
+			* is sometimes larger than oitup, though never by more than the space
+			* needed to append a heap TID.)
+			*/
+
+			hii = PageGetItemId(opage, P_HIKEY);
+			*hii = *ii;
+			ItemIdSetUnused(ii);    /* redundant */
+			((PageHeader) opage)->pd_lower -= sizeof(ItemIdData);
+
+			if (isleaf)
+			{
+				IndexTuple	lastleft;
+				IndexTuple	truncated;
+
+				/*
+				 * Truncate away any unneeded attributes from high key on leaf
+				 * level.  This is only done at the leaf level because downlinks
+				 * in internal pages are either negative infinity items, or get
+				 * their contents from copying from one level down.  See also:
+				 * _bt_split().
+				 *
+				 * We don't try to bias our choice of split point to make it more
+				 * likely that _bt_truncate() can truncate away more attributes,
+				 * whereas the split point used within _bt_split() is chosen much
+				 * more delicately.  Even still, the lastleft and firstright
+				 * tuples passed to _bt_truncate() here are at least not fully
+				 * equal to each other when deduplication is used, unless there is
+				 * a large group of duplicates (also, unique index builds usually
+				 * have few or no spool2 duplicates).  When the split point is
+				 * between two unequal tuples, _bt_truncate() will avoid including
+				 * a heap TID in the new high key, which is the most important
+				 * benefit of suffix truncation.
+				 *
+				 * Overwrite the old item with new truncated high key directly.
+				 * oitup is already located at the physical beginning of tuple
+				 * space, so this should directly reuse the existing tuple space.
+				 */
+				ii = PageGetItemId(opage, OffsetNumberPrev(last_off));
+				lastleft = (IndexTuple) PageGetItem(opage, ii);
+
+				Assert(IndexTupleSize(oitup) > last_truncextra);
+				truncated = _bt_truncate(wstate->index, lastleft, oitup,
+									 wstate->inskey);
+				if (!PageIndexTupleOverwrite(opage, P_HIKEY, truncated, IndexTupleSize(truncated)))
+					elog(ERROR, "failed to add high key to the index page");
+				pfree(truncated);
+
+				/* oitup should continue to point to the page's high key */
+				hii = PageGetItemId(opage, P_HIKEY);
+				oitup = (IndexTuple) PageGetItem(opage, hii);
+			}
+		}
+		else
+		{
+			ItemId		ii_prefix;
+			IndexTuple	lastPostfix;
+			IndexTuple	lastPrefix;
+			OffsetNumber offnum;
+			OffsetNumber pre_last_off = OffsetNumberPrev(last_off);
 
 			/*
-			 * Truncate away any unneeded attributes from high key on leaf
-			 * level.  This is only done at the leaf level because downlinks
-			 * in internal pages are either negative infinity items, or get
-			 * their contents from copying from one level down.  See also:
-			 * _bt_split().
-			 *
-			 * We don't try to bias our choice of split point to make it more
-			 * likely that _bt_truncate() can truncate away more attributes,
-			 * whereas the split point used within _bt_split() is chosen much
-			 * more delicately.  Even still, the lastleft and firstright
-			 * tuples passed to _bt_truncate() here are at least not fully
-			 * equal to each other when deduplication is used, unless there is
-			 * a large group of duplicates (also, unique index builds usually
-			 * have few or no spool2 duplicates).  When the split point is
-			 * between two unequal tuples, _bt_truncate() will avoid including
-			 * a heap TID in the new high key, which is the most important
-			 * benefit of suffix truncation.
-			 *
-			 * Overwrite the old item with new truncated high key directly.
-			 * oitup is already located at the physical beginning of tuple
-			 * space, so this should directly reuse the existing tuple space.
-			 */
-			ii = PageGetItemId(opage, OffsetNumberPrev(last_off));
-			lastleft = (IndexTuple) PageGetItem(opage, ii);
+			* If we use compression, build high key to make it normal tuple,
+			* not just postfix. And copy to the new page both prefix and postfix
+			*/
+			lastPostfix = (IndexTuple) PageGetItem(opage, (PageGetItemId(opage, last_off)));
+			lastPrefix = _bt_find_prefix_tuple(opage, last_off);
+			index_concat_tuples(&oitup, lastPrefix, lastPostfix, tupdes);
 
-			Assert(IndexTupleSize(oitup) > last_truncextra);
-			truncated = _bt_truncate(wstate->index, lastleft, oitup,
+			elog(LOG, "_bt_sortaddtup. prefix %lu and postfix %lu. blkno %u",
+			IndexTupleSize(lastPrefix), IndexTupleSize(lastPostfix), nblkno);
+
+			/* Copy prefix and postfix to the new page */
+			_bt_sortaddtup(npage, IndexTupleSize(lastPrefix), lastPrefix, P_FIRSTKEY, !isleaf);
+			ii_prefix = PageGetItemId(npage, P_FIRSTKEY);
+			ii_prefix->lp_flags = LP_REDIRECT;
+			offnum = OffsetNumberNext(P_FIRSTKEY);
+			_bt_sortaddtup(npage, IndexTupleSize(lastPostfix), lastPostfix, offnum, !isleaf);
+
+			/*
+			* Remove last item from the old page. We know that it's the last
+			* on the page, so moving two pointers is enough.
+			*/
+			((PageHeader) opage)->pd_upper += ItemIdGetLength(PageGetItemId(opage, last_off));
+			ItemIdSetUnused(PageGetItemId(opage, last_off));        /* redundant */
+			((PageHeader) opage)->pd_lower -= sizeof(ItemIdData);
+
+			/* Delete last item if it is the prefix left after deleted item. */
+			if (ItemIdIsRedirected(PageGetItemId(opage, pre_last_off)))
+			{
+				elog(LOG, "_bt_sortaddtup. pre_last_off %u is prefix", pre_last_off);
+				((PageHeader) opage)->pd_upper += ItemIdGetLength(PageGetItemId(opage, pre_last_off));
+				ItemIdSetUnused(PageGetItemId(opage, pre_last_off));    /* redundant */
+				((PageHeader) opage)->pd_lower -= sizeof(ItemIdData);
+			}
+
+			elog(LOG, "_bt_sortaddtup. replace highkey with full tuple %lu blkno %u",
+				IndexTupleSize(oitup), nblkno);
+			elog(LOG, "builadd after split: maxoff %d\n", PageGetMaxOffsetNumber(opage));
+			/* Insert it's full tuple at the end of the page. */
+			if (PageAddItem(opage, oitup, IndexTupleSize(oitup), P_HIKEY,
+					true, false) == InvalidOffsetNumber)
+				elog(ERROR, "failed to add highkey to the index page");
+
+			if (isleaf)
+			{
+				IndexTuple	lastleftprefix;
+				IndexTuple	lastleftpostfix;
+				IndexTuple	lastleft;
+				IndexTuple	truncated;
+
+				/*
+				 * Truncate away any unneeded attributes from high key on leaf
+				 * level.  This is only done at the leaf level because downlinks
+				 * in internal pages are either negative infinity items, or get
+				 * their contents from copying from one level down.  See also:
+				 * _bt_split().
+				 *
+				 * We don't try to bias our choice of split point to make it more
+				 * likely that _bt_truncate() can truncate away more attributes,
+				 * whereas the split point used within _bt_split() is chosen much
+				 * more delicately.  Even still, the lastleft and firstright
+				 * tuples passed to _bt_truncate() here are at least not fully
+				 * equal to each other when deduplication is used, unless there is
+				 * a large group of duplicates (also, unique index builds usually
+				 * have few or no spool2 duplicates).  When the split point is
+				 * between two unequal tuples, _bt_truncate() will avoid including
+				 * a heap TID in the new high key, which is the most important
+				 * benefit of suffix truncation.
+				 *
+				 * Overwrite the old item with new truncated high key directly.
+				 * oitup is already located at the physical beginning of tuple
+				 * space, so this should directly reuse the existing tuple space.
+				 */
+				ii = PageGetItemId(opage, OffsetNumberPrev(last_off));
+				lastleftpostfix = (IndexTuple) PageGetItem(opage, ii);
+				lastleftprefix  = _bt_find_prefix_tuple(opage, last_off);
+				index_concat_tuples(&lastleft, lastleftprefix, lastleftpostfix, tupdes);
+
+				lastleft = (IndexTuple) PageGetItem(opage, ii);
+
+				Assert(IndexTupleSize(oitup) > last_truncextra);
+				truncated = _bt_truncate(wstate->index, lastleft, oitup,
 									 wstate->inskey);
-			if (!PageIndexTupleOverwrite(opage, P_HIKEY, truncated, IndexTupleSize(truncated)))
-				elog(ERROR, "failed to add high key to the index page");
-			pfree(truncated);
+				if (!PageIndexTupleOverwrite(opage, P_HIKEY, truncated, IndexTupleSize(truncated)))
+					elog(ERROR, "failed to add high key to the index page");
+				pfree(truncated);
 
-			/* oitup should continue to point to the page's high key */
-			hii = PageGetItemId(opage, P_HIKEY);
-			oitup = (IndexTuple) PageGetItem(opage, hii);
+				/* oitup should continue to point to the page's high key */
+				hii = PageGetItemId(opage, P_HIKEY);
+				oitup = (IndexTuple) PageGetItem(opage, hii);
+			}
 		}
 
 		/*
@@ -989,7 +1157,10 @@ _bt_buildadd(BTWriteState *wstate, BTPageState *state, IndexTuple itup,
 		/*
 		 * Reset last_off to point to new page
 		 */
-		last_off = P_FIRSTKEY;
+		if (!use_prefix_compression)
+			last_off = P_FIRSTKEY;
+		else
+			last_off = OffsetNumberNext(P_FIRSTKEY);
 	}
 
 	/*
@@ -1014,8 +1185,41 @@ _bt_buildadd(BTWriteState *wstate, BTPageState *state, IndexTuple itup,
 	 * Add the new item into the current page.
 	 */
 	last_off = OffsetNumberNext(last_off);
-	_bt_sortaddtup(npage, itupsz, itup, last_off,
-				   !isleaf && last_off == P_FIRSTKEY);
+	if (!use_prefix_compression)
+	{
+		_bt_sortaddtup(npage, itupsz, itup, last_off,
+					   !isleaf && last_off == P_FIRSTKEY);
+	}
+	else
+	{
+		/* Perform actual insertion(s) */
+		if (!compress)
+		{
+			ItemId ii_prefix;
+
+			/* Insert prefix */
+			itupsz = IndexTupleSize(itupPrefix);
+			itupsz = MAXALIGN(itupsz);
+			elog(LOG, "_bt_sortaddtup. prefix. !compress, blkno %u off %u, isz %lu",
+						nblkno, last_off, IndexTupleSize(itupPrefix));
+
+			_bt_sortaddtup(npage, itupsz, itupPrefix, last_off, !isleaf);
+			ii_prefix = PageGetItemId(npage, last_off);
+			ii_prefix->lp_flags = LP_REDIRECT;
+
+			last_off = OffsetNumberNext(last_off);
+		}
+
+		/* Insert postfix */
+		itupsz = IndexTupleSize(itupPostfix);
+		itupsz = MAXALIGN(itupsz);
+		elog(DEBUG1, "itupPostfix. itupsz %ld, last_off %d",
+						itupsz, last_off);
+		_bt_sortaddtup(npage, itupsz, itupPostfix, last_off, !isleaf);
+
+		pfree(itupPrefix);
+		pfree(itupPostfix);
+	}
 
 	state->btps_buf = nbuf;
 	state->btps_blkno = nblkno;

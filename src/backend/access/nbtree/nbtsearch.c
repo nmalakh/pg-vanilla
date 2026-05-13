@@ -351,6 +351,7 @@ _bt_binsrch(Relation rel,
 				high;
 	int32		result,
 				cmpval;
+	bool		use_prefix_compression = rel->rd_index->indncompresscolumns;
 
 	page = BufferGetPage(buf);
 	opaque = BTPageGetOpaque(page);
@@ -362,6 +363,9 @@ _bt_binsrch(Relation rel,
 
 	low = P_FIRSTDATAKEY(opaque);
 	high = PageGetMaxOffsetNumber(page);
+
+	if (IsSystemRelation(rel) || !P_ISLEAF(opaque))
+		use_prefix_compression = false;
 
 	/*
 	 * If there are no keys on the page, return the first available slot. Note
@@ -392,7 +396,6 @@ _bt_binsrch(Relation rel,
 	while (high > low)
 	{
 		OffsetNumber mid = low + ((high - low) / 2);
-
 		/* We have low <= mid < high, so mid points at a real slot */
 
 		result = _bt_compare(rel, key, page, mid);
@@ -401,6 +404,19 @@ _bt_binsrch(Relation rel,
 			low = mid + 1;
 		else
 			high = mid;
+	}
+
+	if (use_prefix_compression && low < PageGetMaxOffsetNumber(page))
+	{
+		if (ItemIdIsRedirected(PageGetItemId(page, low)))
+		{
+			/* must recheck here */
+			result =  _bt_compare(rel, key, page, low);
+			elog(DEBUG1, "_bt_binsrch. item is prefix %u", low);
+			if (result >= 0)
+				low = low + 1;
+			elog(DEBUG1, "_bt_binsrch. return instead %u", low);
+		}
 	}
 
 	/*
@@ -482,9 +498,13 @@ _bt_binsrch_insert(Relation rel, BTInsertState insertstate)
 				stricthigh;
 	int32		result,
 				cmpval;
+	bool		use_prefix_compression = rel->rd_index->indncompresscolumns;
 
 	page = BufferGetPage(insertstate->buf);
 	opaque = BTPageGetOpaque(page);
+
+	if (IsSystemRelation(rel) || !P_ISLEAF(opaque))
+		use_prefix_compression = false;
 
 	Assert(P_ISLEAF(opaque));
 	Assert(!key->nextkey);
@@ -569,7 +589,7 @@ _bt_binsrch_insert(Relation rel, BTInsertState insertstate)
 										 low, stricthigh,
 										 BufferGetBlockNumber(insertstate->buf),
 										 RelationGetRelationName(rel))));
-
+				//TODO add prefix compression
 			insertstate->postingoff = _bt_binsrch_posting(key, page, mid);
 		}
 	}
@@ -699,6 +719,12 @@ _bt_compare(Relation rel,
 	int			ncmpkey;
 	int			ntupatts;
 	int32		result;
+	bool		use_prefix_compression = rel->rd_index->indncompresscolumns;
+	ItemId iid;
+
+	if (IsSystemRelation(rel) || !P_ISLEAF(opaque) ||
+	 	!(offnum >= P_FIRSTDATAKEY(opaque)))
+		use_prefix_compression = false;
 
 	Assert(_bt_check_natts(rel, key->heapkeyspace, page, offnum));
 	Assert(key->keysz <= IndexRelationGetNumberOfKeyAttributes(rel));
@@ -712,6 +738,26 @@ _bt_compare(Relation rel,
 		return 1;
 
 	itup = (IndexTuple) PageGetItem(page, PageGetItemId(page, offnum));
+	iid = PageGetItemId(page, offnum);
+
+	if (!use_prefix_compression)
+		itup = (IndexTuple) PageGetItem(page, iid);
+	else
+	{
+		/* If it's a prefix tuple, build tuple using nearest postfix */
+		if (ItemIdIsRedirected(iid))
+		{
+			index_concat_tuples(&itup, (IndexTuple) PageGetItem(page, iid),
+							    (IndexTuple) PageGetItem(page, PageGetItemId(page, offnum + 1)),
+								itupdesc);
+			elog(DEBUG1, "_bt_compare. ItemIdIsRedirected offnum %u", offnum);
+		}
+		else
+		{
+			elog(DEBUG1, "_bt_compare. concat item at offnum %u", offnum);
+			itup = _bt_build_tuple(page, offnum, itupdesc);
+		}
+	}
 	ntupatts = BTreeTupleGetNAtts(itup, rel);
 
 	/*
@@ -774,7 +820,11 @@ _bt_compare(Relation rel,
 
 		/* if the keys are unequal, return the difference */
 		if (result != 0)
+		{
+			if (use_prefix_compression)
+				pfree(itup);
 			return result;
+		}
 
 		scankey++;
 	}
@@ -789,7 +839,11 @@ _bt_compare(Relation rel,
 	 * necessary.
 	 */
 	if (key->keysz > ntupatts)
+	{
+		if (use_prefix_compression)
+			pfree(itup);
 		return 1;
+	}
 
 	/*
 	 * Use the heap TID attribute and scantid to try to break the tie.  The
@@ -824,7 +878,15 @@ _bt_compare(Relation rel,
 		 */
 		if (!key->backward && key->keysz == ntupatts && heapTid == NULL &&
 			key->heapkeyspace)
+		{
+			if (use_prefix_compression)
+				pfree(itup);
+
 			return 1;
+		}
+
+		if (use_prefix_compression)
+			pfree(itup);
 
 		/* All provided scankey arguments found to be equal */
 		return 0;
@@ -836,7 +898,11 @@ _bt_compare(Relation rel,
 	 */
 	Assert(key->keysz == IndexRelationGetNumberOfKeyAttributes(rel));
 	if (heapTid == NULL)
+	{
+		if (use_prefix_compression)
+			pfree(itup);
 		return 1;
+	}
 
 	/*
 	 * Scankey must be treated as equal to a posting list tuple if its scantid
@@ -847,15 +913,25 @@ _bt_compare(Relation rel,
 	Assert(ntupatts >= IndexRelationGetNumberOfKeyAttributes(rel));
 	result = ItemPointerCompare(key->scantid, heapTid);
 	if (result <= 0 || !BTreeTupleIsPosting(itup))
+	{
+		if (use_prefix_compression)
+			pfree(itup);
 		return result;
+	}
 	else
 	{
 		result = ItemPointerCompare(key->scantid,
 									BTreeTupleGetMaxHeapTID(itup));
 		if (result > 0)
+		{
+			if (use_prefix_compression)
+				pfree(itup);
 			return 1;
+		}
 	}
 
+	if (use_prefix_compression)
+		pfree(itup);
 	return 0;
 }
 
@@ -1651,7 +1727,6 @@ _bt_steppage(IndexScanDesc scan, ScanDirection dir)
 				lastcurrblkno;
 
 	Assert(BTScanPosIsValid(so->currPos));
-
 	/* Before leaving current page, deal with any killed items */
 	if (so->numKilled > 0)
 		_bt_killitems(scan);
@@ -2097,6 +2172,7 @@ _bt_get_endpoint(Relation rel, uint32 level, bool rightmost)
 	OffsetNumber offnum;
 	BlockNumber blkno;
 	IndexTuple	itup;
+	bool use_prefix_compression = rel->rd_index->indncompresscolumns;
 
 	/*
 	 * If we are looking for a leaf page, okay to descend from fast root;
@@ -2113,6 +2189,9 @@ _bt_get_endpoint(Relation rel, uint32 level, bool rightmost)
 
 	page = BufferGetPage(buf);
 	opaque = BTPageGetOpaque(page);
+
+	if (IsSystemRelation(rel) || !P_ISLEAF(opaque))
+		use_prefix_compression = false;
 
 	for (;;)
 	{
@@ -2147,7 +2226,14 @@ _bt_get_endpoint(Relation rel, uint32 level, bool rightmost)
 		if (rightmost)
 			offnum = PageGetMaxOffsetNumber(page);
 		else
+		{
 			offnum = P_FIRSTDATAKEY(opaque);
+			if (use_prefix_compression)
+			{
+				Assert(ItemIdIsRedirected(PageGetItemId(page, offnum)));
+				offnum = OffsetNumberNext(offnum);
+			}
+		}
 
 		if (offnum < 1 || offnum > PageGetMaxOffsetNumber(page))
 			elog(PANIC, "offnum out of range");

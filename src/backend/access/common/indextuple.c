@@ -77,7 +77,6 @@ index_form_tuple_context(TupleDesc tupleDescriptor,
 	bool		hasnull = false;
 	uint16		tupmask = 0;
 	int			numberOfAttributes = tupleDescriptor->natts;
-
 #ifdef TOAST_INDEX_HACK
 	Datum		untoasted_values[INDEX_MAX_KEYS] = {0};
 	bool		untoasted_free[INDEX_MAX_KEYS] = {0};
@@ -150,7 +149,6 @@ index_form_tuple_context(TupleDesc tupleDescriptor,
 
 	if (hasnull)
 		infomask |= INDEX_NULL_MASK;
-
 	hoff = IndexInfoFindDataOffset(infomask);
 #ifdef TOAST_INDEX_HACK
 	data_size = heap_compute_data_size(tupleDescriptor,
@@ -184,7 +182,6 @@ index_form_tuple_context(TupleDesc tupleDescriptor,
 			pfree(DatumGetPointer(untoasted_values[i]));
 	}
 #endif
-
 	/*
 	 * We do this because heap_fill_tuple wants to initialize a "tupmask"
 	 * which is used for HeapTuples, but we want an indextuple infomask. The
@@ -485,6 +482,83 @@ CopyIndexTuple(IndexTuple source)
 	result = (IndexTuple) palloc(size);
 	memcpy(result, source, size);
 	return result;
+}
+
+
+void
+index_split_tuple(IndexTuple tup, IndexTuple *prefix, IndexTuple *postfix,
+				  TupleDesc tupleDesc, int nprefixattrs)
+{
+	Datum	values[INDEX_MAX_KEYS];
+	bool	isnull[INDEX_MAX_KEYS];
+
+	TupleDesc postfixDesc;
+	TupleDesc prefixDesc;
+	/* Assert to protect callers who allocate fixed-size arrays */
+	Assert(tupleDesc->natts <= INDEX_MAX_KEYS);
+
+	index_deform_tuple(tup, tupleDesc,
+					   values, isnull);
+
+	/* form prefix tuple */
+	prefixDesc = CreateTupleDescCopySpecial(tupleDesc,
+			0, nprefixattrs);
+
+	*prefix = index_form_tuple(prefixDesc, values, isnull);
+	FreeTupleDesc(prefixDesc);
+
+	/* form postfix tuple */
+	if(tupleDesc->natts > 0 && nprefixattrs <= tupleDesc->natts)
+	{
+		postfixDesc = CreateTupleDescCopySpecial(tupleDesc,
+				nprefixattrs, tupleDesc->natts - nprefixattrs);
+		*postfix = index_form_tuple(postfixDesc, &values[nprefixattrs], &isnull[nprefixattrs]);
+		FreeTupleDesc(postfixDesc);
+	}
+	else
+	{
+		postfixDesc = CreateTupleDescCopySpecial(tupleDesc,
+				nprefixattrs - 1, tupleDesc->natts - nprefixattrs);
+		*postfix = index_form_tuple(postfixDesc, &values[nprefixattrs], &isnull[nprefixattrs]);
+		FreeTupleDesc(postfixDesc);
+	}
+
+	ItemPointerCopy(&(tup->t_tid), &((*postfix)->t_tid));
+}
+
+void
+index_concat_tuples(IndexTuple *tup, IndexTuple prefix,
+					IndexTuple postfix,TupleDesc tupleDesc)
+{
+	Datum	values[INDEX_MAX_KEYS];
+	bool	isnull[INDEX_MAX_KEYS];
+	int		i;
+	int attnum = 0;
+	int natts = tupleDesc->natts;
+	int nprefixattrs = 1;
+	TupleDesc postfixDesc;
+
+	/* Assert to protect callers who allocate fixed-size arrays */
+	Assert(tupleDesc->natts <= INDEX_MAX_KEYS);
+
+	/* get prefix_attributes */
+	for (i = 0; i < nprefixattrs; i++, attnum++)
+	{
+		values[attnum] = index_getattr(prefix, i + 1, tupleDesc, &isnull[attnum]);
+	}
+
+	/* get postfix */
+	postfixDesc = CreateTupleDescCopySpecial(tupleDesc,
+			nprefixattrs, natts - nprefixattrs);
+	for (i = 0; i < postfixDesc->natts; i++, attnum++)
+	{
+		values[attnum] = index_getattr(postfix, i + 1, postfixDesc, &isnull[attnum]);
+	}
+
+	FreeTupleDesc(postfixDesc);
+	/* form tuple */
+	*tup = index_form_tuple(tupleDesc, values, isnull);
+	ItemPointerCopy(&(postfix->t_tid), &((*tup)->t_tid));
 }
 
 /*

@@ -181,7 +181,7 @@ typedef struct IndexInfo
 	int			ii_NumIndexAttrs;
 	/* number of key columns in index */
 	int			ii_NumIndexKeyAttrs;
-
+	int			ii_CompressColumns;	/* number of prefix columns to compress */
 	/*
 	 * Underlying-rel attribute numbers used as keys (zeroes indicate
 	 * expressions). It also contains info about included columns.

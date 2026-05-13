@@ -834,12 +834,13 @@ IndexInfo *
 makeIndexInfo(int numattrs, int numkeyattrs, Oid amoid, List *expressions,
 			  List *predicates, bool unique, bool nulls_not_distinct,
 			  bool isready, bool concurrent, bool summarizing,
-			  bool withoutoverlaps)
+			  bool withoutoverlaps, int compressColumns)
 {
 	IndexInfo  *n = makeNode(IndexInfo);
 
 	n->ii_NumIndexAttrs = numattrs;
 	n->ii_NumIndexKeyAttrs = numkeyattrs;
+	n->ii_CompressColumns = compressColumns;
 	Assert(n->ii_NumIndexKeyAttrs != 0);
 	Assert(n->ii_NumIndexKeyAttrs <= n->ii_NumIndexAttrs);
 	n->ii_Unique = unique;

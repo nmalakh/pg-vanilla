@@ -151,9 +151,13 @@ _bt_findsplitloc(Relation rel,
 	bool		usemult;
 	SplitPoint	leftpage,
 				rightpage;
+	bool		use_prefix_compression = rel->rd_index->indncompresscolumns;
 
 	opaque = BTPageGetOpaque(origpage);
 	maxoff = PageGetMaxOffsetNumber(origpage);
+
+	if (IsSystemRelation(rel) || !P_ISLEAF(opaque))
+		use_prefix_compression = false;
 
 	/* Total free space available on a btree page, after fixed overhead */
 	leftspace = rightspace =
@@ -214,6 +218,13 @@ _bt_findsplitloc(Relation rel,
 
 		itemid = PageGetItemId(origpage, offnum);
 		itemsz = MAXALIGN(ItemIdGetLength(itemid)) + sizeof(ItemIdData);
+
+		if (use_prefix_compression && ItemIdIsRedirected(itemid))
+		{
+			/* We can not split prefix and postfix tuples. */
+			olddataitemstoleft += itemsz;
+			continue;
+		}
 
 		/*
 		 * When item offset number is not newitemoff, neither side of the

@@ -392,6 +392,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
 				access_method_clause attr_name
 				table_access_method_clause name cursor_name file_name
 				cluster_index_specification
+%type <ival>	opt_compress
 
 %type <list>	func_name handler_name qual_Op qual_all_Op subquery_Op
 				opt_inline_handler opt_validator validator_clause
@@ -8432,7 +8433,7 @@ defacl_privilege_target:
 
 IndexStmt:	CREATE opt_unique INDEX opt_concurrently opt_single_name
 			ON relation_expr access_method_clause '(' index_params ')'
-			opt_include opt_unique_null_treatment opt_reloptions OptTableSpace where_clause
+			opt_include opt_unique_null_treatment opt_reloptions OptTableSpace where_clause opt_compress
 				{
 					IndexStmt *n = makeNode(IndexStmt);
 
@@ -8447,6 +8448,7 @@ IndexStmt:	CREATE opt_unique INDEX opt_concurrently opt_single_name
 					n->options = $14;
 					n->tableSpace = $15;
 					n->whereClause = $16;
+					n->compressColumns = $17;
 					n->excludeOpNames = NIL;
 					n->idxcomment = NULL;
 					n->indexOid = InvalidOid;
@@ -8464,7 +8466,7 @@ IndexStmt:	CREATE opt_unique INDEX opt_concurrently opt_single_name
 				}
 			| CREATE opt_unique INDEX opt_concurrently IF_P NOT EXISTS name
 			ON relation_expr access_method_clause '(' index_params ')'
-			opt_include opt_unique_null_treatment opt_reloptions OptTableSpace where_clause
+			opt_include opt_unique_null_treatment opt_reloptions OptTableSpace where_clause opt_compress
 				{
 					IndexStmt *n = makeNode(IndexStmt);
 
@@ -8479,6 +8481,7 @@ IndexStmt:	CREATE opt_unique INDEX opt_concurrently opt_single_name
 					n->options = $17;
 					n->tableSpace = $18;
 					n->whereClause = $19;
+					n->compressColumns = $20;
 					n->excludeOpNames = NIL;
 					n->idxcomment = NULL;
 					n->indexOid = InvalidOid;
@@ -8499,6 +8502,11 @@ IndexStmt:	CREATE opt_unique INDEX opt_concurrently opt_single_name
 opt_unique:
 			UNIQUE									{ $$ = true; }
 			| /*EMPTY*/								{ $$ = false; }
+		;
+
+opt_compress:
+			COMPRESSION Iconst						{ $$ = $2; }
+			| /*EMPTY*/								{ $$ = 0; }
 		;
 
 access_method_clause:
