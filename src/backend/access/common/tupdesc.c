@@ -348,7 +348,7 @@ CreateTupleDescCopySpecial(TupleDesc tupdesc, int startatt, int natts)
 	 */
 	for (i = 0; i < natts; i++)
 	{
-		Form_pg_attribute att = TupleDescAttr(desc, (i + startatt));
+		Form_pg_attribute att = TupleDescAttr(tupdesc, (i + startatt));
 		att->attnotnull = false;
 		att->atthasdef = false;
 		att->atthasmissing = false;

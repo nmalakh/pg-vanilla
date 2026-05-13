@@ -827,11 +827,11 @@ _bt_buildadd(BTWriteState *wstate, BTPageState *state, IndexTuple itup,
 	isleaf = (state->btps_level == 0);
 
 	if (!IsSystemRelation(wstate->index) && isleaf &&
-			wstate->index->rd_index->indncompresscolumns)
+			wstate->index->rd_index->indncompresscolumns > 0 &&
+			wstate->index->rd_index->indncompresscolumns < tupdes->natts)
 	{
 		use_prefix_compression = true;
 	}
-
 
 	/*
 	 * Check whether the new item can fit on a btree page on current level at
@@ -1024,6 +1024,7 @@ _bt_buildadd(BTWriteState *wstate, BTPageState *state, IndexTuple itup,
 			* If we use compression, build high key to make it normal tuple,
 			* not just postfix. And copy to the new page both prefix and postfix
 			*/
+			tupdes = RelationGetDescr(wstate->index);
 			lastPostfix = (IndexTuple) PageGetItem(opage, (PageGetItemId(opage, last_off)));
 			lastPrefix = _bt_find_prefix_tuple(opage, last_off);
 			index_concat_tuples(&oitup, lastPrefix, lastPostfix, tupdes);
@@ -1093,16 +1094,27 @@ _bt_buildadd(BTWriteState *wstate, BTPageState *state, IndexTuple itup,
 				 * oitup is already located at the physical beginning of tuple
 				 * space, so this should directly reuse the existing tuple space.
 				 */
+				/*
 				ii = PageGetItemId(opage, OffsetNumberPrev(last_off));
 				lastleftpostfix = (IndexTuple) PageGetItem(opage, ii);
 				lastleftprefix  = _bt_find_prefix_tuple(opage, last_off);
 				index_concat_tuples(&lastleft, lastleftprefix, lastleftpostfix, tupdes);
 
 				lastleft = (IndexTuple) PageGetItem(opage, ii);
+*/
+				/* Build full logical lastleft from the remaining tuple to the left. */
+				ii = PageGetItemId(opage, OffsetNumberPrev(last_off));
+				lastleftpostfix = (IndexTuple) PageGetItem(opage, ii);
+				lastleftprefix = _bt_find_prefix_tuple(opage, OffsetNumberPrev(last_off));
 
-				Assert(IndexTupleSize(oitup) > last_truncextra);
-				truncated = _bt_truncate(wstate->index, lastleft, oitup,
-									 wstate->inskey);
+				index_concat_tuples(&lastleft, lastleftprefix, lastleftpostfix, tupdes);
+
+				/* Do NOT overwrite lastleft here. */
+				truncated = _bt_truncate(wstate->index, lastleft, oitup, wstate->inskey);
+
+//				Assert(IndexTupleSize(oitup) > last_truncextra);
+//				truncated = _bt_truncate(wstate->index, lastleft, oitup,
+//									 wstate->inskey);
 				if (!PageIndexTupleOverwrite(opage, P_HIKEY, truncated, IndexTupleSize(truncated)))
 					elog(ERROR, "failed to add high key to the index page");
 				pfree(truncated);

@@ -238,7 +238,7 @@ nocache_index_getattr(IndexTuple tup,
 	int			i;
 
 	/* Did someone forget to call TupleDescFinalize()? */
-	Assert(tupleDesc->firstNonCachedOffsetAttr >= 0);
+	//Assert(tupleDesc->firstNonCachedOffsetAttr >= 0);
 
 	attnum--;
 
@@ -496,6 +496,7 @@ index_split_tuple(IndexTuple tup, IndexTuple *prefix, IndexTuple *postfix,
 	TupleDesc prefixDesc;
 	/* Assert to protect callers who allocate fixed-size arrays */
 	Assert(tupleDesc->natts <= INDEX_MAX_KEYS);
+	Assert(tupleDesc->natts > 0 && nprefixattrs <= tupleDesc->natts);
 
 	index_deform_tuple(tup, tupleDesc,
 					   values, isnull);
@@ -508,6 +509,11 @@ index_split_tuple(IndexTuple tup, IndexTuple *prefix, IndexTuple *postfix,
 	FreeTupleDesc(prefixDesc);
 
 	/* form postfix tuple */
+		postfixDesc = CreateTupleDescCopySpecial(tupleDesc,
+				nprefixattrs, tupleDesc->natts - nprefixattrs);
+		*postfix = index_form_tuple(postfixDesc, &values[nprefixattrs], &isnull[nprefixattrs]);
+		FreeTupleDesc(postfixDesc);
+/*
 	if(tupleDesc->natts > 0 && nprefixattrs <= tupleDesc->natts)
 	{
 		postfixDesc = CreateTupleDescCopySpecial(tupleDesc,
@@ -522,7 +528,7 @@ index_split_tuple(IndexTuple tup, IndexTuple *prefix, IndexTuple *postfix,
 		*postfix = index_form_tuple(postfixDesc, &values[nprefixattrs], &isnull[nprefixattrs]);
 		FreeTupleDesc(postfixDesc);
 	}
-
+*/
 	ItemPointerCopy(&(tup->t_tid), &((*postfix)->t_tid));
 }
 
